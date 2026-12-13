@@ -68,10 +68,11 @@ check("正文完整", "Hello after body retry" in raw, raw[:120])
 check("上游调用两次",CALLS["n"]==2,CALLS["n"])
 rows=[]
 p=os.path.join(USAGE_DIR,"usage.jsonl")
-if os.path.exists(p):
-    for line in open(p,encoding="utf-8",errors="replace"):
-        try: rows.append(json.loads(line))
-        except Exception: pass
+if P.wb_usage_io.log_key(p)[0]:
+    with P.wb_usage_io.open_log(p,"r",encoding="utf-8") as fh:
+        for line in fh:
+            try: rows.append(json.loads(line))
+            except Exception: pass
 row=rows[-1] if rows else {}
 check("auto_retry 标记",row.get("auto_retry") is True,row)
 check("同账号",row.get("account")==uid,row.get("account"))

@@ -137,10 +137,11 @@ check("上游被调用两次", CALLS["n"]==2, CALLS["n"])
 
 rows=[]
 path=os.path.join(USAGE_DIR,"usage.jsonl")
-if os.path.exists(path):
-    for line in open(path,encoding="utf-8",errors="replace"):
-        try: rows.append(json.loads(line))
-        except Exception: pass
+if P.wb_usage_io.log_key(path)[0]:
+    with P.wb_usage_io.open_log(path,"r",encoding="utf-8") as fh:
+        for line in fh:
+            try: rows.append(json.loads(line))
+            except Exception: pass
 row=rows[-1] if rows else {}
 check("usage 行标记 auto_retry", row.get("auto_retry") is True, row)
 first_uid = CALLS["uids"][0] if CALLS["uids"] else ""
@@ -164,10 +165,11 @@ check("换号阶段 HTTP 200", st2 == 200, st2)
 check("换号阶段内容完整", "Hello after abort retry" in raw2, raw2[:120])
 check("换号阶段调用三次", CALLS["n"] == 3, CALLS["n"])
 rows2=[]
-if os.path.exists(path):
-    for line in open(path,encoding="utf-8",errors="replace"):
-        try: rows2.append(json.loads(line))
-        except Exception: pass
+if P.wb_usage_io.log_key(path)[0]:
+    with P.wb_usage_io.open_log(path,"r",encoding="utf-8") as fh:
+        for line in fh:
+            try: rows2.append(json.loads(line))
+            except Exception: pass
 row2 = rows2[-1] if rows2 else {}
 switch_first_uid = CALLS["uids"][0] if CALLS["uids"] else ""
 check("换号后账号不同", bool(switch_first_uid)
