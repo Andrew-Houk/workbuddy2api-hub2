@@ -36,6 +36,7 @@ import atexit
 import json
 import math
 import os
+import wb_ledger
 import queue
 import random
 import secrets
@@ -106,8 +107,11 @@ import wb_mcp
 import wb_watermark
 import wb_pricing
 import wb_usage_io
+import wb_usage_sqlite
+
 import wb_keyquota
 from wb_usage_board import UsageBoard
+import wb_board_rollups
 import wb_settings
 import wb_image_format
 import wb_webprompts
@@ -745,7 +749,7 @@ def learn_image_price(model, credit):
         _MEDIA_IMAGE_PRICES[model] = price
         try:
             _ensure_prices_dir(_MEDIA_IMAGE_PRICES_PATH)
-            with open(_MEDIA_IMAGE_PRICES_PATH, "w", encoding="utf-8") as handle:
+            with wb_ledger.data_file(_MEDIA_IMAGE_PRICES_PATH, "w", encoding="utf-8") as handle:
                 json.dump(_MEDIA_IMAGE_PRICES, handle, ensure_ascii=False,
                           indent=2, sort_keys=True)
         except Exception:                                # noqa: BLE001
@@ -773,7 +777,7 @@ def load_media_prices():
     global _MEDIA_IMAGE_PRICES_PATH
     _MEDIA_IMAGE_PRICES_PATH = media_image_prices_path()
     try:
-        with open(_MEDIA_IMAGE_PRICES_PATH, encoding="utf-8") as handle:
+        with wb_ledger.data_file(_MEDIA_IMAGE_PRICES_PATH, encoding="utf-8") as handle:
             image_payload = json.load(handle)
         if isinstance(image_payload, dict):
             with _MEDIA_PRICES_LOCK:
@@ -785,7 +789,7 @@ def load_media_prices():
     except Exception:                                    # noqa: BLE001
         pass
     try:
-        with open(path, encoding="utf-8") as handle:
+        with wb_ledger.data_file(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except Exception:                                    # noqa: BLE001
         return
@@ -815,7 +819,7 @@ def _save_media_prices_locked():
                for (model, resolution, tier), price in _MEDIA_PRICES.items()}
     try:
         _ensure_prices_dir(path)
-        with open(path, "w", encoding="utf-8") as handle:
+        with wb_ledger.data_file(path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
     except Exception:                                    # noqa: BLE001
         pass                                             # 落盘失败不影响派发
@@ -911,7 +915,7 @@ def backfill_media_prices():
     不做这一步，网关会一直用 26/秒的上界，直到下一次真跑视频。
     """
     try:
-        with open(os.path.join(wb_media_tasks.default_out_dir(), "tasks.json"),
+        with wb_ledger.data_file(os.path.join(wb_media_tasks.default_out_dir(), "tasks.json"),
                   encoding="utf-8") as handle:
             payload = json.load(handle)
     except Exception:                                    # noqa: BLE001
@@ -1544,6 +1548,40 @@ def cors_origin_allowed(path):
     return path.startswith(CORS_PATH_PREFIXES)
 _lock = threading.Lock()
 _login_lock = threading.Lock()
+class _LiveUsage:
+    """Process-wide counters, with no log reads or account identifiers."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = 0
+        self.seconds = [None] * 60
+
+    def add_completed(self, tokens):
+        count = max(0, int(tokens or 0))
+        with self.lock:
+            now = int(time.monotonic())
+            slot = now % 60
+            bucket = self.seconds[slot]
+            if not bucket or bucket[0] != now:
+                bucket = self.seconds[slot] = [now, 0, 0]
+            bucket[1] += 1
+            bucket[2] += count
+
+    def chat_delta(self, delta):
+        with self.lock:
+            self.active += delta
+
+    def snapshot(self):
+        with self.lock:
+            now = int(time.monotonic())
+            recent = [b for b in self.seconds if b and 0 <= now - b[0] < 60]
+            return {"rpm": sum(b[1] for b in recent),
+                    "tpm": sum(b[2] for b in recent),
+                    "active_chats": self.active,
+                    "chat_limit": MAX_CONCURRENT_CHAT}
+
+
+_live_usage = _LiveUsage()
 _chat_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CHAT)
 def resize_chat_slots(ready_accounts):
     """Size the chat concurrency ceiling from the pool, when asked to.
@@ -2252,11 +2290,15 @@ def _persist_usage(row, fail_label):
                 USAGE_LOG, json.dumps(row, ensure_ascii=False),
                 lambda error: log("%s: %s" % (fail_label, error))):
             return
+        if USAGE_DB is not None and not getattr(USAGE_DB, "primary", False):
+            USAGE_DB.wake.set()
         # The daily guard is evaluated on the next request. Let its cached fold
         # observe this row immediately instead of handing the same account a
         # request for up to _STATS_TTL seconds after it crossed the limit.
         with _daily_usage_lock:
             _daily_usage["at"] = 0.0
+        if row_outcome(row) == "completed":
+            _live_usage.add_completed(row.get("total_tokens"))
     except Exception as exc:
         log("%s: %s" % (fail_label, exc))
 
@@ -3311,7 +3353,7 @@ def _scan_daily_usage(offset, state):
     """
     midnight = _local_midnight()
     if not wb_usage_io.log_key(USAGE_LOG)[0]:
-        if not os.path.isfile(USAGE_LOG):
+        if not wb_ledger.store(USAGE_LOG) and not os.path.isfile(USAGE_LOG):
             raise FileNotFoundError(USAGE_LOG)
 
     def fold(row):
@@ -3977,7 +4019,7 @@ def note_limit_event(account, model, reset_at):
         }
         try:
             os.makedirs(USAGE_DIR, exist_ok=True)
-            with open(LIMIT_EVENTS_FILE, "a", encoding="utf-8") as fh:
+            with wb_ledger.data_file(LIMIT_EVENTS_FILE, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
         except Exception as exc:
             log("limit event not persisted: %s" % exc)
@@ -4109,7 +4151,7 @@ def _estimate_daily_stamp():
     恰好有 mtime/大小相同的文件几乎不可能，但也没必要赌）。
     """
     try:
-        st = os.stat(ESTIMATE_DAILY_FILE)
+        st = wb_ledger.stat(ESTIMATE_DAILY_FILE)
         return (ESTIMATE_DAILY_FILE, st.st_mtime_ns, st.st_size)
     except OSError:
         return (ESTIMATE_DAILY_FILE, None, None)
@@ -4129,7 +4171,7 @@ def _estimate_daily_read():
     days = {}
     if stamp[1] is not None:
         try:
-            with open(ESTIMATE_DAILY_FILE, "r", encoding="utf-8") as fh:
+            with wb_ledger.data_file(ESTIMATE_DAILY_FILE, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError, UnicodeDecodeError):
             data = None
@@ -4148,9 +4190,8 @@ def _estimate_daily_write(days):
     text = json.dumps({"schema": _ESTIMATE_SCHEMA, "days": days},
                       ensure_ascii=False, separators=(",", ":"))
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        with wb_ledger.rewrite(ESTIMATE_DAILY_FILE, tmp, newline="\n") as fh:
             fh.write(text)
-        os.replace(tmp, ESTIMATE_DAILY_FILE)
     except OSError:
         try:
             os.unlink(tmp)
@@ -4949,7 +4990,9 @@ _EMPTY_TIMELINE = []
 def _open_usage_or_file(path=None, mode="rb", encoding=None):
     path = path or USAGE_LOG
     if path != USAGE_LOG:
-        return open(path, mode, encoding=encoding)
+        return wb_ledger.data_file(path, mode, encoding=encoding)
+    if wb_ledger.store(path):
+        return wb_usage_io.open_log(path, mode, encoding)
     if not wb_usage_io.has_archive(path):
         try:
             handle = open(path, mode, encoding=encoding) if encoding else open(path, mode)
@@ -4980,7 +5023,7 @@ def _usage_log_key(path=None):
     try:
         if path is None or path == USAGE_LOG:
             return wb_usage_io.log_key(USAGE_LOG)
-        info = os.stat(path)
+        info = wb_ledger.stat(path)
         return (info.st_size, info.st_dev, info.st_ino)
     except OSError:
         return (0, 0, 0)
@@ -6631,6 +6674,11 @@ def _usage_timeseries_scan(realm, lo, hi, step):
     # at 的类型跟着 lo 走（切片路径按 lo 的类型对齐存量的整数桶），
     # 两边的 JSON 字节才与切片逐字节一致（见 _series_slice_minutes）。
     origin = int(origin) if isinstance(lo, int) else float(origin)
+    if USAGE_DB is not None:
+        indexed = USAGE_DB.read(wb_usage_sqlite.series, realm, lo, hi, step,
+                                origin, _series_credit_entry, _SERIES_CREDITS_KEEP)
+        if indexed is not None:
+            return indexed
     # 窗口内 credit 前 50 条：大小 50 的最小堆，堆顶是当前的第 50 名。旧实现
     # 把整窗的计费行全 append 进列表、扫完再 sort 整份切前 50——排序的是上万
     # 条，留下的只有 50 条。堆把每行压到一次「比不比堆顶大」的比较，进不了
@@ -6916,6 +6964,8 @@ def _recent_index_enabled():
 
     与 WB_USAGE_CACHE 同款：每次调用读环境变量，不在导入时定死。
     """
+    if wb_ledger.store(USAGE_LOG):
+        return False
     return os.environ.get("WB_RECENT_INDEX", "0").strip().lower() in (
         "1", "true", "yes", "on")
 
@@ -7668,7 +7718,8 @@ def _recent_reply_stamp():
             wb_pricing.usd_cny(),
             wb_pricing._file_key(wb_pricing.overrides_path()),
             wb_pricing._file_key(wb_pricing.markup_path()),
-            _recent_index_enabled(), RECENT_FILTER_SCAN_ROWS)
+            _recent_index_enabled(), RECENT_FILTER_SCAN_ROWS,
+            USAGE_DB.cache_key() if USAGE_DB is not None else None)
 
 
 def _recent_cached_entry(query_key):
@@ -7767,7 +7818,11 @@ def recent_usage(limit=100, realm=None, page=1, account=None, model=None, key=No
     total_exact = True
     capped = False
     raw_total = None
-    if filters:
+    indexed = USAGE_DB.read(wb_usage_sqlite.recent, realm, filters, cap_rows,
+                            page, limit) if USAGE_DB is not None else None
+    if indexed is not None:
+        raw_total, capped, total, total_pages, page, page_rows = indexed
+    elif filters:
         want = min(page * limit, cap_rows) if cap_rows > 0 else page * limit
         matches, scanned, truncated = _recent_scan_filtered(realm, want, filters)
         if cap_rows > 0 and len(matches) >= cap_rows:
@@ -8481,7 +8536,7 @@ def load_task_progress():
         return
     _tasks_progress_loaded = True
     try:
-        with open(task_progress_path(), encoding="utf-8-sig") as fh:
+        with wb_ledger.data_file(task_progress_path(), encoding="utf-8-sig") as fh:
             raw = json.load(fh)
     except FileNotFoundError:
         return
@@ -8528,9 +8583,8 @@ def save_task_progress():
     tmp = path + ".tmp"
     try:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with wb_ledger.rewrite(path, tmp) as fh:
             fh.write(payload)
-        os.replace(tmp, path)
         _tasks_progress_last_payload = payload
         return True
     except Exception:
@@ -8957,8 +9011,15 @@ def _usage_by_account_buckets():
         log_key = _usage_log_key()
         pruned_stamp = wb_usage_io.pruned_stamp(USAGE_LOG)
         if _byacct_state["buckets"] is None:
-            # 全新状态（进程刚起来）：先问 checkpoint，问不到才从零折起。
-            if not _usage_cache_adopt_by_account(_byacct_state, log_key):
+            # Seed once, then keep the cheaper incremental in-memory fold.
+            indexed = (USAGE_DB.read(wb_usage_sqlite.accounts, _fold_usage_by_account)
+                       if USAGE_DB is not None else None)
+            if indexed is not None:
+                buckets, offset = indexed
+                _byacct_state.update(buckets=buckets, offset=offset,
+                                     tail=_log_tail_signature(offset),
+                                     pruned_stamp=pruned_stamp, pruned_loaded=True)
+            elif not _usage_cache_adopt_by_account(_byacct_state, log_key):
                 _byacct_state.update({"buckets": {}, "offset": 0, "tail": b"",
                                       "pruned_stamp": pruned_stamp,
                                       "pruned_loaded": False})
@@ -9185,13 +9246,20 @@ def model_credit_trend(realm, days=None, *, since=None, until=None, rolling=Fals
         for day, entries in sorted(buckets.items()):
             if (first is not None and day < first) or day > last:
                 continue
+            # A chart has one point per model/day. Combine samples before
+            # dividing so each token has equal weight across selected exits.
+            daily = {}
             for (sample_realm, model), (tokens, credits, count) in entries.items():
-                if sample_realm == realm:
-                    observed.add(day)
-                    by_model.setdefault(model, []).append({
-                        "date": day, "tokens": tokens, "credits": credits, "samples": count,
-                        "credits_per_100m_tokens": credits / tokens * 100_000_000,
-                    })
+                if realm != "all" and sample_realm != realm:
+                    continue
+                t, c, n = daily.get(model, (0, 0, 0))
+                daily[model] = t + tokens, c + credits, n + count
+            for model, (tokens, credits, count) in daily.items():
+                observed.add(day)
+                by_model.setdefault(model, []).append({
+                    "date": day, "tokens": tokens, "credits": credits, "samples": count,
+                    "credits_per_100m_tokens": credits / tokens * 100_000_000,
+                })
     if first is None:
         first = min(observed, default=last)
     start_date = date.fromisoformat(first)
@@ -11351,44 +11419,48 @@ def _compute_usage_analytics_uncached(realm=None, since=None, until=None, stats=
             # that stops where that fold stopped), so one page never mixes two
             # reads.
             win_maps = _analytics_window(realm, since, until, offset, pricing_on)
-        parts = _merge_analytics_halves(all_maps, win_maps)
-        acct_map = parts["accts"]
-        model_map = parts["models"]
-        key_map = parts["keys"]
-        _enrich_accounts_from_pool(acct_map, realm=realm)
-        all_summary = parts["summary"]
-        window_summary = parts["window_summary"]
-        _finalize_analytics_stat(all_summary)
-        _finalize_analytics_stat(window_summary)
-        for a in acct_map.values():
-            _finalize_analytics_stat(a["window"])
-            _finalize_analytics_stat(a["all_time"])
-        for m in model_map.values():
-            _finalize_analytics_stat(m["window"])
-            _finalize_analytics_stat(m["all_time"])
-        accts_list = sorted(acct_map.values(), key=lambda a: (-a["window"]["total_tokens"], -a["all_time"]["total_tokens"]))
-        models_list = sorted(model_map.values(), key=lambda m: (-m["window"]["total_tokens"], -m["all_time"]["total_tokens"]))
-        keys_list = _build_key_rows(key_map, realm=realm)
-        return {
-            # The resolved window travels with the payload so the page can label
-            # its first column from what the server actually applied, not from
-            # what the panel hoped it sent.
-            "window": {"since": since, "until": until},
-            "realm": realm or "all",
-            # Cost figures are CNY; the panel divides by this rate to show USD.
-            "usd_cny": wb_pricing.usd_cny(),
-            "summary": {"window": window_summary, "all_time": all_summary},
-            "accounts": accts_list,
-            "models": models_list,
-            # Same rows, folded by the API key that called the gateway instead of
-            # by the upstream account that served the call. One key can be served
-            # by several accounts and one account can serve several keys, so this
-            # is a second view of the same spend, not a breakdown of it.
-            "keys": keys_list,
-        }
+        return _finish_analytics(all_maps, win_maps, realm, since, until)
     finally:
         if stats_owned:
             del _usage_scan_local.stats
+
+
+def _finish_analytics(all_maps, win_maps, realm, since, until):
+    parts = _merge_analytics_halves(all_maps, win_maps)
+    acct_map = parts["accts"]
+    model_map = parts["models"]
+    key_map = parts["keys"]
+    _enrich_accounts_from_pool(acct_map, realm=realm)
+    all_summary = parts["summary"]
+    window_summary = parts["window_summary"]
+    _finalize_analytics_stat(all_summary)
+    _finalize_analytics_stat(window_summary)
+    for a in acct_map.values():
+        _finalize_analytics_stat(a["window"])
+        _finalize_analytics_stat(a["all_time"])
+    for m in model_map.values():
+        _finalize_analytics_stat(m["window"])
+        _finalize_analytics_stat(m["all_time"])
+    accts_list = sorted(acct_map.values(), key=lambda a: (-a["window"]["total_tokens"], -a["all_time"]["total_tokens"]))
+    models_list = sorted(model_map.values(), key=lambda m: (-m["window"]["total_tokens"], -m["all_time"]["total_tokens"]))
+    keys_list = _build_key_rows(key_map, realm=realm)
+    return {
+        # The resolved window travels with the payload so the page can label
+        # its first column from what the server actually applied, not from
+        # what the panel hoped it sent.
+        "window": {"since": since, "until": until},
+        "realm": realm or "all",
+        # Cost figures are CNY; the panel divides by this rate to show USD.
+        "usd_cny": wb_pricing.usd_cny(),
+        "summary": {"window": window_summary, "all_time": all_summary},
+        "accounts": accts_list,
+        "models": models_list,
+        # Same rows, folded by the API key that called the gateway instead of
+        # by the upstream account that served the call. One key can be served
+        # by several accounts and one account can serve several keys, so this
+        # is a second view of the same spend, not a breakdown of it.
+        "keys": keys_list,
+    }
 
 
 USAGE_BOARD = None
@@ -11877,23 +11949,29 @@ def prune_usage_history(keep_days=None, keep_rows=None, now=None):
     days = cfg["retention_days"] if keep_days is None else max(0, int(keep_days))
     rows = cfg["retention_max_rows"] if keep_rows is None else max(0, int(keep_rows))
     pricing = _pricing_inputs(True)
+    ledger = wb_ledger.store(USAGE_LOG)
     agg = _PrunedUsageAggregator(
         pricing=pricing,
-        existing_rows=wb_usage_io.iter_pruned_rows(USAGE_LOG),
+        existing_rows=() if ledger else wb_usage_io.iter_pruned_rows(USAGE_LOG),
     )
-    res = wb_usage_io.prune_usage_log(
-        USAGE_LOG,
-        keep_days=days,
-        keep_rows=rows,
-        now=now,
-        fold_dropped=agg.add,
-        commit_dropped=lambda: wb_usage_io.write_pruned_rows(USAGE_LOG, agg.rows()),
-    )
+    if ledger:
+        res = ledger.prune(max(0, days), max(0, rows), now, agg)
+    else:
+        res = wb_usage_io.prune_usage_log(
+            USAGE_LOG,
+            keep_days=days,
+            keep_rows=rows,
+            now=now,
+            fold_dropped=agg.add,
+            commit_dropped=lambda: wb_usage_io.write_pruned_rows(USAGE_LOG, agg.rows()),
+        )
     pruned_rows = int(res.get("pruned_rows") or 0)
     kept_rows = int(res.get("kept_rows") or 0)
     freed_bytes = int(res.get("freed_bytes") or 0)
     if pruned_rows > 0:
         _invalidate_usage_after_prune()
+        if USAGE_DB is not None and not getattr(USAGE_DB, "primary", False):
+            USAGE_DB.wake.set()
         log("usage pruned: pruned=%d kept=%d freed=%dB"
             % (pruned_rows, kept_rows, freed_bytes), tag="usage")
     disk = wb_usage_io.usage_disk_bytes(USAGE_LOG)
@@ -11916,8 +11994,9 @@ def prune_usage_history(keep_days=None, keep_rows=None, now=None):
 def _maintain_usage_archive(stop):
     global _last_auto_prune_at
     limit = wb_usage_io.rotation_bytes()
-    wb_usage_io.rotate(USAGE_LOG, limit)
-    wb_usage_io.maintain_archive(USAGE_LOG, limit, stop)
+    if not wb_ledger.store(USAGE_LOG):
+        wb_usage_io.rotate(USAGE_LOG, limit)
+        wb_usage_io.maintain_archive(USAGE_LOG, limit, stop)
     if _usage_cache_enabled() and not stop.is_set():
         for segment in reversed(wb_usage_io.sealed_segments(USAGE_LOG)):
             plain = segment[4]
@@ -11988,7 +12067,7 @@ def _board_heat(now, realm=None):
     return _board_series(lo, math.nextafter(hi, -math.inf), 86400, realm)
 
 
-def _board_previous(period, start, now, step, realm=None):
+def _board_previous(period, start, now, step, realm=None, series=None):
     if period in ("today", "week", "month", "d3", "d30"):
         if period == "month":
             prev_start = _local_midnight(start - 1)
@@ -11998,7 +12077,7 @@ def _board_previous(period, start, now, step, realm=None):
         else:
             prev_start = start - (now - start)
         prev_end = min(start, prev_start + (now - start))
-        rows = _board_series(prev_start, prev_end, step, realm)["series"]
+        rows = (series or _board_series)(prev_start, prev_end, step, realm)["series"]
         fields = {"tok": "total_tokens", "req": "requests", "cred": "credit",
                   "prompt": "prompt_tokens", "cached": "cached_tokens"}
         result = {name: sum(row.get(field, 0) for row in rows)
@@ -12008,7 +12087,42 @@ def _board_previous(period, start, now, step, realm=None):
     return None
 
 
+def _native_board(ledger, key, matrix, stop, progress):
+    period, since, until, realm = key[:4]
+    now = time.time()
+    lo, hi = _usage_board_window(period, since, until, now)
+    end = now if hi is None else hi
+    start = lo if lo is not None else _local_midnight(now, 365) if period == "all" else end - 86400
+    span = end - start
+    step = 60 if span <= 21600 else 3600 if span <= 14 * 86400 else 86400
+    with wb_board_rollups.snapshot(sys.modules[__name__], ledger, stop, progress) as view:
+        if len(key) > 4 and key[4] and _pricing_stats_key(view.pricing) != key[4]:
+            raise RuntimeError("usage statistics settings changed")
+        total, window = view.analytics(realm, lo, hi)
+        analytics = _finish_analytics(total, window, None if realm == "all" else realm, lo, hi)
+        series = view.series(start, end, step, realm)
+        series.update(since=start, until=end, bucket_seconds=step)
+        core = dict(analytics=analytics, series=series)
+        if not matrix:
+            return core, None
+        if hasattr(progress, "publish"):
+            progress.publish(core)
+        heat = view.heat(now, realm)
+        previous = _board_previous(period, start, now, step, realm, view.series)
+    return core, dict(perf=perf_stats(realm=realm), heat=heat, previous=previous)
+
+
 def _build_usage_board(key, matrix, stop, progress):
+    ledger = wb_ledger.store(USAGE_LOG)
+    if ledger:
+        try:
+            return _native_board(ledger, key, matrix, stop, progress)
+        except InterruptedError:
+            return None, None
+        except Exception as exc:
+            log("board rollup unavailable (%s), using ledger" % type(exc).__name__,
+                level="WARN", tag="usage")
+
     period, since, until, realm = key[:4]
     expected_stats_key = key[4] if len(key) > 4 else None
     # 具体出口的 board 只需要该出口的折叠：先预热全出口会白扫一遍日志。
@@ -12074,10 +12188,29 @@ def _preview_usage_today(key, stop):
 
 
 def _start_usage_board():
-    board = UsageBoard(lambda: wb_usage_io.log_key(USAGE_LOG), _maintain_usage_archive,
+    ledger = wb_ledger.store(USAGE_LOG)
+    last = None
+
+    def maintain(stop):
+        nonlocal last
+        _maintain_usage_archive(stop)
+        if not ledger or stop.is_set():
+            return
+        stamp = ledger.key()
+        if stamp != last:
+            try:
+                with wb_board_rollups.snapshot(sys.modules[__name__], ledger, stop, board._set_progress):
+                    pass
+                last = stamp
+            except InterruptedError:
+                return
+            except Exception as exc:
+                log("board precompute failed (%s)" % type(exc).__name__, level="WARN", tag="usage")
+
+    board = UsageBoard(lambda: wb_usage_io.log_key(USAGE_LOG), maintain,
                        _build_usage_board, lambda exc: log(
                            "usage dashboard: %s" % exc, level="WARN", tag="usage"),
-                       preview=_preview_usage_today)
+                       preview=None if ledger else _preview_usage_today)
     board.start()
     return board
 
@@ -12145,6 +12278,8 @@ def _usage_cache_enabled():
     每次调用都读环境变量而不是在导入时定死：现场用它紧急关掉，测试用它在一
     个进程里来回切，而一次 os.environ.get 的开销在刷新路径上可以忽略。
     """
+    if wb_ledger.store(USAGE_LOG):
+        return False
     return os.environ.get("WB_USAGE_CACHE", "1").strip().lower() not in (
         "0", "false", "no", "off")
 
@@ -13903,6 +14038,55 @@ def _panel_device_token_status(accounts_dir):
         }
 
 
+USAGE_DB = None
+_USAGE_DB_LOCK = threading.Lock()
+_USAGE_UPGRADE_BYTES = 0
+
+
+def _init_usage_index():
+    """Run before any jobs can append. A native database always takes priority."""
+    global USAGE_DB, _USAGE_UPGRADE_BYTES
+    with _USAGE_DB_LOCK:
+        _USAGE_UPGRADE_BYTES = 0
+        settings = wb_settings.load(ACCOUNTS_DIR)
+        directory = os.path.dirname(os.path.abspath(USAGE_LOG))
+        existing = os.path.isfile(os.path.join(directory, wb_ledger.NAME))
+        enabled = settings.get("usage_db_enabled")
+        if not existing and enabled is None:
+            _USAGE_UPGRADE_BYTES = wb_usage_io.log_key(USAGE_LOG)[0]
+            pruned = wb_usage_io.pruned_stamp(USAGE_LOG)
+            if pruned:
+                _USAGE_UPGRADE_BYTES += pruned[2]
+            if _USAGE_UPGRADE_BYTES:
+                return
+        if not existing and enabled is False:
+            return
+        if not existing:
+            try:
+                wb_ledger.convert(directory, progress=log, accounts=ACCOUNTS_DIR)
+            except Exception as exc:
+                if os.path.exists(os.path.join(directory, wb_ledger.NAME)):
+                    raise
+                log("SQLite migration failed (%s), retaining legacy storage" % type(exc).__name__,
+                    level="WARN", tag="usage")
+                return
+        ledger = wb_ledger.Ledger(directory, row_realm, ACCOUNTS_DIR)
+        if not existing:
+            wb_ledger.retire_legacy(directory, ACCOUNTS_DIR)
+        wb_ledger.CURRENT = USAGE_DB = ledger
+
+
+def _decide_usage_upgrade(enable):
+    """Only the first explicit decision wins, even across multiple open tabs."""
+    global _USAGE_UPGRADE_BYTES
+    with _USAGE_DB_LOCK:
+        if _USAGE_UPGRADE_BYTES and "usage_db_enabled" not in wb_settings.load(ACCOUNTS_DIR):
+            wb_settings.set_usage_db_enabled(ACCOUNTS_DIR, enable)
+            _USAGE_UPGRADE_BYTES = 0
+        return {"usage_db_enabled": wb_settings.usage_db_enabled(ACCOUNTS_DIR),
+                "usage_db": USAGE_DB.status() if USAGE_DB is not None else {"state": "off"}}
+
+
 def runtime_settings_view():
     """Current panel-visible settings (never returns passwords or secrets)."""
     key = API_KEY or ""
@@ -14081,6 +14265,10 @@ def runtime_settings_view():
         "embeddings": wb_settings.embeddings_config(ACCOUNTS_DIR),
         "embeddings_minimums": dict(wb_settings.EMBEDDINGS_MINIMUMS),
         "embeddings_limits": dict(wb_settings.EMBEDDINGS_LIMITS),
+        "usage_upgrade_bytes": (_USAGE_UPGRADE_BYTES if _USAGE_UPGRADE_BYTES and
+                                "usage_db_enabled" not in wb_settings.load(ACCOUNTS_DIR) else 0),
+        "usage_db_enabled": bool(wb_ledger.store(USAGE_LOG)) or wb_settings.usage_db_enabled(ACCOUNTS_DIR),
+        "usage_db": USAGE_DB.status() if USAGE_DB is not None else {"state": "off"},
         "log_db_enabled": wb_settings.log_db_enabled(ACCOUNTS_DIR),
         "stats_tz_beijing": wb_settings.stats_tz_beijing(ACCOUNTS_DIR),
         "log_db_max_rows": wb_settings.log_db_max_rows(ACCOUNTS_DIR),
@@ -14123,7 +14311,7 @@ def runtime_settings_view():
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
         "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
-"version": "2.5.4",
+"version": "2.6.0",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -24809,7 +24997,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.5.4"
+    server_version = "wb-proxy/2.6.0"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -25383,7 +25571,11 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self._payload_or_error()
                 if payload is None:
                     return
-                result = wb_data_backup.choose(data, payload.get("id"), action == "confirm")
+                if (action == "confirm" and "convert_sqlite" not in payload
+                        and wb_data_backup.status(data).get("storage") == "legacy"):
+                    raise wb_data_backup.BackupError("Choose whether to convert this legacy backup.")
+                result = wb_data_backup.choose(data, payload.get("id"), action == "confirm",
+                                               payload.get("convert_sqlite"))
         except wb_data_backup.BackupError as exc:
             self.close_connection = True
             return self._error(400, str(exc), "invalid_request_error")
@@ -25754,7 +25946,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         is_text_route = path in (
             "/v1/models", "/models", "/v1/balance-summary",
-            "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
+            "/usage", "/v1/usage", "/usage/recent", "/usage/analytics", "/usage/live",
             "/usage/model-credit-trend",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
             "/usage/timeseries", "/usage/board", "/activity/history",
@@ -25830,6 +26022,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_media_models(query)
         if path in ("/usage", "/v1/usage"):
             return self._get_v1_usage(query)
+        if path == "/settings/usage-index":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            index = USAGE_DB
+            status = index.status() if index is not None else {"state": "off"}
+            tag = _cache_etag("usage-index", status, status.get("last_sync") or 0)
+            return self._json_cached(200, lambda: status, lambda: tag)
+        if path == "/usage/live":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            return self._json(200, _live_usage.snapshot())
         if path == "/usage/recent":
             return self._get_usage_recent(query)
         if path == "/accounts/credits/detail":
@@ -26971,7 +27174,7 @@ class Handler(BaseHTTPRequestHandler):
         realm = (query.get("realm") or [CURRENT_REALM])[0]
         period, since, until = range_query(query)
         try:
-            if realm not in ("intl", "cn", "codearts", "raccoon"):
+            if realm not in ("intl", "cn", "codearts", "raccoon", "all"):
                 raise ValueError
             if period is None:
                 days = int((query.get("days") or ["14"])[0])
@@ -27018,7 +27221,7 @@ class Handler(BaseHTTPRequestHandler):
             (query.get("rev") or [None])[0],
             (query.get("matrix_rev") or [None])[0],
             preview_revision=(query.get("preview_rev") or [None])[0],
-            closed=closed, force=query.get("refresh") == ["1"]))
+            closed=closed, force=query.get("refresh") == ["1"], wait=.065))
 
     def _get_usage_by_account(self):
         if not self._authorized():
@@ -29463,6 +29666,16 @@ class Handler(BaseHTTPRequestHandler):
                 "settings_corrupt",
             )
         try:
+            if "usage_db_upgrade" in payload:
+                choice = payload["usage_db_upgrade"]
+                if len(payload) != 1 or not isinstance(choice, bool):
+                    return self._error(400, "expected a single boolean usage_db_upgrade",
+                                       "invalid_request_error")
+                try:
+                    decision = _decide_usage_upgrade(choice)
+                except OSError:
+                    return self._error(500, "cannot save usage index preference", "settings_io")
+                return self._json(200, decision)
             return Handler._apply_settings_save(self, payload)
         except wb_settings.SettingsCorrupt as exc:
             return self._error(409, str(exc), "settings_corrupt")
@@ -30198,6 +30411,16 @@ class Handler(BaseHTTPRequestHandler):
                     "invalid_request_error")
             wb_settings.set_affinity_stable_key_enabled(ACCOUNTS_DIR, raw)
             reply["affinity_stable_key_enabled"] = raw
+        if "usage_db_enabled" in payload:
+            raw = payload["usage_db_enabled"]
+            if not isinstance(raw, bool):
+                return self._error(400, "usage_db_enabled must be true or false",
+                                   "invalid_request_error")
+            if not raw and wb_ledger.store(USAGE_LOG):
+                return self._error(409, "Restore a legacy backup to use JSONL.", "invalid_request_error")
+            with _USAGE_DB_LOCK:
+                wb_settings.set_usage_db_enabled(ACCOUNTS_DIR, raw)
+            reply["usage_db_enabled"] = raw
         if "log_db_enabled" in payload or "log_db_max_rows" in payload \
                 or "log_db_max_days" in payload or "log_db_max_bytes" in payload:
             # 日志落库（默认关闭）：开关与三条保留上限一次提交里可以任选子集，
@@ -33784,9 +34007,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._anthropic_rate_limited(
                         RateLimited(None, message, wait=5, message=message,
                                     reset_at=time.time() + 5, error_code="pool_busy"))
+                _live_usage.chat_delta(1)
                 try:
                     return self._handle_messages(payload)
                 finally:
+                    _live_usage.chat_delta(-1)
                     _chat_slots.release()
             # Both OpenAI-shaped routes below can hold a thread for up to 600s.
             # Take a slot for the duration; release it in finally so every early
@@ -33799,9 +34024,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._rate_limited(
                     RateLimited(None, message, wait=5, message=message,
                                 reset_at=time.time() + 5, error_code="pool_busy"))
+            _live_usage.chat_delta(1)
             try:
                 return self._dispatch_chat_post(path, payload)
             finally:
+                _live_usage.chat_delta(-1)
                 _chat_slots.release()
         finally:
             _release_key_slot(self.key_entry)
@@ -34805,6 +35032,7 @@ def _bootstrap_runtime(args):
     # 日志落库（默认关闭）：在账号池之前初始化，好让「池加载失败」这类最需要
     # 事后留档的启动日志也能进库。关闭时这里只造一个 enabled=False 的空壳，
     # 不建文件、不改日志路径。
+    _init_usage_index()
     LOG_STORE = wb_logstore.LogStore(os.path.join(USAGE_DIR, "logs.sqlite3"))
     apply_log_db_settings()
     # 统计时区（默认关闭）：在账号池与任何一行日志之前定下来，免得启动头几
@@ -34858,6 +35086,9 @@ def _bootstrap_runtime(args):
         log("panel      : password is still the default 'admin' - change it in the panel")
     # 实测单价账本：读回来才能让"付得起吗"用真实价格判断，而不是每次都从
     # 26 积分/秒的上界起算。
+    if wb_ledger.store(USAGE_LOG):
+        USAGE_DB.keep_open()
+        USAGE_DB.bind_media(wb_media_tasks.default_out_dir())
     load_media_prices()
     backfill_media_prices()
     POOL = wb_accounts.AccountPool(ACCOUNTS_DIR, log=log)
@@ -35070,7 +35301,7 @@ def _start_usage_warmup():
 
 
 def _serve_forever(args):
-    global USAGE_BOARD
+    global USAGE_BOARD, USAGE_DB, _USAGE_UPGRADE_BYTES
     try:
         server = GatewayServer((args.host, args.port), Handler)
     except OSError as exc:
@@ -35112,6 +35343,11 @@ def _serve_forever(args):
         if USAGE_BOARD is not None:
             USAGE_BOARD.close()
             USAGE_BOARD = None
+        with _USAGE_DB_LOCK:
+            _USAGE_UPGRADE_BYTES = 0
+            if USAGE_DB is not None:
+                USAGE_DB.close()
+                USAGE_DB = wb_ledger.CURRENT = None
         try:
             server.server_close()
         except Exception:
