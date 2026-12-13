@@ -620,17 +620,35 @@ def media_key_spend_allow(key_id, cost, limit):
     return True, ""
 
 
-def media_budget_ok(account, cost):
-    """派发前的两道预算预检，返回 (是否够, 不够的原因)。
+def media_reserve(account, model=None):
+    """这次调用要替账号留住、不能动用的积分。
+
+    与 `Account.reserve_blocked()` 同一口径：保留积分为 0 时不管，免费模型不受影响
+    （#95 的验收 5：免费模型、打卡任务照旧）。
+    """
+    is_free = getattr(account, "model_is_free", None)
+    if model and callable(is_free) and is_free(model):
+        return 0
+    try:
+        return int(getattr(account, "reserve_credits", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def media_budget_ok(account, cost, model=None):
+    """派发前的三道预算预检，返回 (是否够, 不够的原因)。
 
     `ready()` 只回答「这个账号此刻能不能用」，不回答「付不付得起这一次」：
     一条 5 秒 kling 视频约 128 积分，在 300 积分余额的账号上是 43%；而
     `credit_limit_blocked()` 只在 `used >= limit` 时才为真，**不预判本次成本**。
-    所以两道都要看：
+    所以三道都要看：
 
       1. 缓存余额 `credits["remain"]` —— 余额未知时不拦（与 reserve_blocked 同一口径，
          否则新装的账号会永远派不出去）
-      2. 日限额余量 `daily_credit_limit - daily_credits_today` —— 不预检的话，
+      2. 保留线 `reserve_credits` —— `reserve_blocked()` 只比「当前余额」，
+         余额 150、保留 100 的账号接一条 128 分的视频照样放行，一次就打到 22。
+         这里按「本次预估上界」比：`remain - cost >= reserve` 才派（#95）
+      3. 日限额余量 `daily_credit_limit - daily_credits_today` —— 不预检的话，
          媒体单次超额会把账号当日额度顶穿，然后 chat 也被 credit_limit_blocked 摘掉
     """
     credits = getattr(account, "credits", None)
@@ -639,8 +657,13 @@ def media_budget_ok(account, cost):
             remain = float(credits.get("remain"))
         except (TypeError, ValueError):
             remain = None
-        if remain is not None and remain < cost:
-            return False, "缓存余额 %g 积分 < 本次预估 %g" % (remain, cost)
+        if remain is not None:
+            reserve = media_reserve(account, model)
+            if remain - cost < reserve:
+                if reserve and remain >= cost:
+                    return False, ("缓存余额 %g - 本次预估 %g 会低于保留线 %g"
+                                   % (remain, cost, reserve))
+                return False, "缓存余额 %g 积分 < 本次预估 %g" % (remain, cost)
     try:
         limit = int(getattr(account, "daily_credit_limit", 0) or 0)
     except (TypeError, ValueError):
@@ -1105,7 +1128,7 @@ def _pick_media_account_for(realm, model_id, cost_hint, excluded, allowed=None):
         if not pinned.ready(model=model_id):
             raise wb_media.MediaError(
                 "UPSTREAM", "钉住的账号此刻不可用：%s" % pinned.unavailable_reason(model=model_id))
-        ok, reason = media_budget_ok(pinned, cost_hint)
+        ok, reason = media_budget_ok(pinned, cost_hint, model=model_id)
         if not ok:
             raise wb_media.MediaError("NO_CREDIT", "钉住的账号付不起这次调用：%s" % reason)
         return pinned
@@ -1115,7 +1138,7 @@ def _pick_media_account_for(realm, model_id, cost_hint, excluded, allowed=None):
                if medias is not None else None)
     if account is None:
         return None
-    ok, reason = media_budget_ok(account, cost_hint)
+    ok, reason = media_budget_ok(account, cost_hint, model=model_id)
     if not ok:
         raise wb_media.MediaError("NO_CREDIT", "%s 付不起这次调用：%s" % (account.uid[:8], reason))
     return account
@@ -29005,7 +29028,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise wb_media.MediaError(
                     "UPSTREAM", "钉住的账号此刻不可用：%s"
                     % pinned.unavailable_reason(model=model_id))
-            ok, reason = media_budget_ok(pinned, cost_hint)
+            ok, reason = media_budget_ok(pinned, cost_hint, model=model_id)
             if not ok:
                 raise wb_media.MediaError(
                     "NO_CREDIT", "钉住的账号付不起这次调用：%s" % reason)
@@ -29024,7 +29047,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise wb_media.MediaError(
                     "UPSTREAM", "没有可用账号跑这次媒体请求；"
                     + medias.empty_detail(realm))
-            ok, reason = media_budget_ok(account, cost_hint)
+            ok, reason = media_budget_ok(account, cost_hint, model=model_id)
             if ok:
                 return account
             skipped.append("%s %s" % ((account.uid or "?")[:8], reason))
